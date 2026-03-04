@@ -64,14 +64,28 @@ def remap_mae_keys(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tenso
     return remapped
 
 
+def _is_flat_state_dict(checkpoint: dict) -> bool:
+    """Check if checkpoint is already a flat state_dict (keys are tensor names)."""
+    return any(
+        k.startswith(("spectral_adapter.", "vit_core."))
+        for k in checkpoint.keys()
+    )
+
+
 def load_mae_checkpoint(
     checkpoint_path: str | Path,
     map_location: str | torch.device = "cpu",
 ) -> dict[str, torch.Tensor]:
-    """Load a SpectralEarth MAE checkpoint and return remapped encoder weights.
+    """Load a SpectralEarth MAE checkpoint and return encoder weights.
+
+    Handles two formats:
+    - Pre-extracted ``.pth`` files with flat state_dict (keys start with
+      ``spectral_adapter.*`` / ``vit_core.*``)
+    - Lightning ``.ckpt`` files with nested ``state_dict`` key requiring
+      prefix stripping
 
     Args:
-        checkpoint_path: Path to the ``.ckpt`` file.
+        checkpoint_path: Path to the ``.ckpt`` or ``.pth`` file.
         map_location: Device to map tensors to.
 
     Returns:
@@ -79,7 +93,7 @@ def load_mae_checkpoint(
 
     Raises:
         FileNotFoundError: If checkpoint file doesn't exist.
-        KeyError: If checkpoint has no ``state_dict`` key.
+        KeyError: If checkpoint format is unrecognized.
     """
     path = Path(checkpoint_path)
     if not path.exists():
@@ -87,9 +101,14 @@ def load_mae_checkpoint(
 
     checkpoint = torch.load(path, map_location=map_location, weights_only=False)
 
-    if "state_dict" not in checkpoint:
-        raise KeyError(
-            f"Checkpoint missing 'state_dict' key. Found keys: {list(checkpoint.keys())}"
-        )
+    # Format 1: Pre-extracted .pth with flat state_dict
+    if _is_flat_state_dict(checkpoint):
+        return checkpoint
 
-    return remap_mae_keys(checkpoint["state_dict"])
+    # Format 2: Lightning .ckpt with nested state_dict
+    if "state_dict" in checkpoint:
+        return remap_mae_keys(checkpoint["state_dict"])
+
+    raise KeyError(
+        f"Unrecognized checkpoint format. Found keys: {list(checkpoint.keys())[:10]}"
+    )

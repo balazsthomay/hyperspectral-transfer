@@ -116,16 +116,28 @@ class TestLoadMaeCheckpoint:
         with pytest.raises(FileNotFoundError):
             load_mae_checkpoint(tmp_path / "nonexistent.ckpt")
 
-    def test_missing_state_dict_key(self, tmp_path):
+    def test_unrecognized_format(self, tmp_path):
         path = tmp_path / "bad.ckpt"
         torch.save({"model": {}}, path)
-        with pytest.raises(KeyError, match="state_dict"):
+        with pytest.raises(KeyError, match="Unrecognized checkpoint format"):
             load_mae_checkpoint(path)
 
-    def test_round_trip(self, tmp_path):
+    def test_round_trip_lightning_format(self, tmp_path):
         path = tmp_path / "test.ckpt"
         fake_sd = _make_fake_mae_state_dict()
         torch.save({"state_dict": fake_sd}, path)
         remapped = load_mae_checkpoint(path)
         assert "spectral_adapter.0.weight" in remapped
         assert "vit_core.patch_embed.proj.weight" in remapped
+
+    def test_flat_state_dict_format(self, tmp_path):
+        path = tmp_path / "mae.pth"
+        flat_sd = {
+            "spectral_adapter.0.weight": torch.randn(32, 1, 5, 1, 1),
+            "vit_core.cls_token": torch.randn(1, 1, 384),
+            "vit_core.patch_embed.proj.weight": torch.randn(384, 128, 4, 4),
+        }
+        torch.save(flat_sd, path)
+        loaded = load_mae_checkpoint(path)
+        assert set(loaded.keys()) == set(flat_sd.keys())
+        assert "spectral_adapter.0.weight" in loaded
