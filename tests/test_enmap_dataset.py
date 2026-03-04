@@ -3,32 +3,55 @@
 import numpy as np
 import pytest
 import torch
+from pathlib import Path
 
-from hst.data.enmap_dataset import EnMAPDataset, _deterministic_split
+from hst.data.enmap_dataset import EnMAPDataset, _deterministic_split, _find_tif_files
+
+
+def _write_tif(path, data, count=202, height=32, width=32):
+    """Helper to write a GeoTIFF."""
+    import rasterio
+    from rasterio.transform import from_bounds
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    transform = from_bounds(0, 0, 1, 1, width, height)
+    with rasterio.open(
+        path, "w", driver="GTiff",
+        height=height, width=width, count=count,
+        dtype=str(data.dtype), transform=transform,
+    ) as dst:
+        dst.write(data)
 
 
 @pytest.fixture
 def fake_tif_dir(tmp_path):
     """Create fake GeoTIFF files using rasterio."""
-    import rasterio
-    from rasterio.transform import from_bounds
-
     for i in range(20):
-        path = tmp_path / f"patch_{i:04d}.tif"
         data = np.random.rand(202, 32, 32).astype(np.float32)
-        transform = from_bounds(0, 0, 1, 1, 32, 32)
-        with rasterio.open(
-            path,
-            "w",
-            driver="GTiff",
-            height=32,
-            width=32,
-            count=202,
-            dtype="float32",
-            transform=transform,
-        ) as dst:
-            dst.write(data)
+        _write_tif(tmp_path / f"patch_{i:04d}.tif", data)
+    return tmp_path
 
+
+@pytest.fixture
+def fake_nested_dir(tmp_path):
+    """Create nested dir structure mimicking SpectralEarth: enmap/{scene_id}/{patch_id}.tif."""
+    enmap_root = tmp_path / "enmap"
+    cdl_root = tmp_path / "cdl"
+    scenes = ["000001", "000002", "000003", "000004"]
+    for scene in scenes:
+        for patch_idx in range(5):
+            patch_name = f"{patch_idx:05d}.tif"
+            # EnMAP image
+            data = np.random.rand(202, 32, 32).astype(np.float32) * 5000
+            _write_tif(enmap_root / scene / patch_name, data)
+            # CDL label (single band, int16)
+            cdl = np.full((1, 32, 32), 176, dtype=np.int16)  # Grass/Pasture
+            if patch_idx < 2:
+                cdl[:] = 1  # Corn
+            elif patch_idx < 3:
+                cdl[:] = 5  # Soybeans
+            _write_tif(cdl_root / scene / patch_name, cdl, count=1)
     return tmp_path
 
 
@@ -96,3 +119,59 @@ class TestEnMAPDataset:
     def test_empty_dir(self, tmp_path):
         ds = EnMAPDataset(tmp_path, split="all")
         assert len(ds) == 0
+
+    def test_labeler_integration(self, fake_tif_dir):
+        """Dataset passes raw image and path to labeler."""
+        calls = []
+
+        def mock_labeler(image, path):
+            calls.append((image.shape, Path(path).name))
+            return torch.tensor(42)
+
+        ds = EnMAPDataset(fake_tif_dir, split="all", labeler=mock_labeler)
+        item = ds[0]
+        assert "label" in item
+        assert item["label"].item() == 42
+        assert len(calls) == 1
+        assert calls[0][0] == (202, 32, 32)
+
+    def test_no_labeler_no_label_key(self, fake_tif_dir):
+        ds = EnMAPDataset(fake_tif_dir, split="all")
+        item = ds[0]
+        assert "label" not in item
+
+
+class TestFindTifFiles:
+    def test_flat_dir(self, fake_tif_dir):
+        files = _find_tif_files(fake_tif_dir)
+        assert len(files) == 20
+
+    def test_nested_dir(self, fake_nested_dir):
+        files = _find_tif_files(fake_nested_dir / "enmap")
+        assert len(files) == 20  # 4 scenes × 5 patches
+
+
+class TestNestedDataset:
+    def test_loads_nested(self, fake_nested_dir):
+        ds = EnMAPDataset(fake_nested_dir / "enmap", split="all")
+        assert len(ds) == 20
+
+    def test_with_cdl_labeler(self, fake_nested_dir):
+        from hst.data.pseudo_labels import CDLLabeler
+
+        labeler = CDLLabeler(
+            cdl_root=fake_nested_dir / "cdl",
+            enmap_root=fake_nested_dir / "enmap",
+            min_coverage=0.5,
+        )
+        ds = EnMAPDataset(
+            fake_nested_dir / "enmap",
+            split="all",
+            labeler=labeler,
+        )
+        # Check that labels are assigned
+        labels = [ds[i]["label"].item() for i in range(len(ds))]
+        # Should have corn (0), soybeans (1), grassland (3)
+        assert 0 in labels  # Corn
+        assert 1 in labels  # Soybeans
+        assert 3 in labels  # Grassland
