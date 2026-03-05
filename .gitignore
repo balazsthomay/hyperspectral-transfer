@@ -13,3 +13,6 @@ SPEC.md
 CLAUDE.md
 .claude
 specs/
+.pytest_cache
+
+data/
