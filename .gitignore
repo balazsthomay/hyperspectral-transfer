@@ -14,5 +14,10 @@ CLAUDE.md
 .claude
 specs/
 .pytest_cache
+.coverage
 
 data/
+checkpoints/
+enmap_cdl/
+enmap_cdl.tar.gz
+results/models/
