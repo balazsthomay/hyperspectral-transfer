@@ -38,7 +38,7 @@ from hst.models.encoder import SpectralEncoder
 from hst.models.factory import build_model
 from hst.training.trainer import train, set_seed, TrainResult
 from hst.training.label_efficiency import run_label_efficiency, LabelEfficiencyResult
-from hst.analysis.band_importance import IntegratedGradientsAttribution
+from hst.analysis.band_importance import AblationAttribution
 from hst.analysis.band_selection import band_drop_curve
 from hst.analysis.cross_sensor import run_cross_sensor_experiment
 from hst.visualization.band_heatmaps import plot_band_importance, plot_band_importance_heatmap
@@ -260,10 +260,9 @@ def run_anomaly(args: argparse.Namespace, device: torch.device) -> dict:
         for batch in train_loader:
             images = batch["image"].to(device)
             optimizer.zero_grad()
-            # AnomalyHead returns dict with "reconstruction" and "anomaly_score"
             features = model.encoder(images)
-            output = model.head(features)
-            loss = criterion(output["reconstruction"], features)
+            reconstruction = model.head(features)
+            loss = criterion(reconstruction, features)
             loss.backward()
             optimizer.step()
             epoch_loss += loss.item()
@@ -279,6 +278,28 @@ def run_anomaly(args: argparse.Namespace, device: torch.device) -> dict:
 
 # ── Label efficiency helper ─────────────────────────────────────────────────
 
+def _extract_features(encoder, dataset, device, batch_size=16):
+    """Extract features from a frozen encoder once for fast linear probing."""
+    from torch.utils.data import DataLoader, TensorDataset
+
+    loader = DataLoader(dataset, batch_size=batch_size, num_workers=2)
+    all_features = []
+    all_labels = []
+
+    encoder.eval()
+    with torch.no_grad():
+        for batch in loader:
+            images = batch["image"].to(device)
+            features = encoder(images).cpu()
+            all_features.append(features)
+            if "label" in batch:
+                all_labels.append(batch["label"])
+
+    features = torch.cat(all_features)
+    labels = torch.cat(all_labels) if all_labels else None
+    return TensorDataset(features, labels) if labels is not None else features
+
+
 def _run_label_efficiency_for_task(
     task: str,
     train_ds,
@@ -287,49 +308,114 @@ def _run_label_efficiency_for_task(
     device: torch.device,
     num_classes: int,
 ) -> dict[str, list[LabelEfficiencyResult]]:
-    """Run label efficiency experiment for a single task, comparing methods."""
+    """Run label efficiency experiment using cached features for speed."""
     label_counts = [10, 25, 50, 100, 250]
     n_seeds = 3
 
     results = {}
 
-    # Method 1: Pretrained frozen encoder + linear probe
+    # Pre-extract features for both methods (massive speedup: encoder runs once)
+    print("    Extracting pretrained features...")
+    pretrained_enc = build_encoder(args.checkpoint, device, frozen=True)
+    train_cached_pt = _extract_features(pretrained_enc, train_ds, device, args.batch_size)
+    val_cached_pt = _extract_features(pretrained_enc, val_ds, device, args.batch_size)
+    del pretrained_enc
+    torch.cuda.empty_cache() if device.type == "cuda" else None
+
+    print("    Extracting random-init features...")
+    random_enc = SpectralEncoder(frozen=True).to(device)
+    train_cached_rnd = _extract_features(random_enc, train_ds, device, args.batch_size)
+    val_cached_rnd = _extract_features(random_enc, val_ds, device, args.batch_size)
+    del random_enc
+    torch.cuda.empty_cache() if device.type == "cuda" else None
+
+    # Method 1: Pretrained frozen features + linear probe
     print("    Method: pretrained_frozen")
 
-    def _make_model_frozen():
-        enc = build_encoder(args.checkpoint, device, frozen=True)
-        return build_model(task, head_type="linear", num_classes=num_classes, encoder=enc).to(device)
+    def _make_head_pt():
+        return nn.Linear(384, num_classes).to(device)
 
-    results["pretrained_frozen"] = run_label_efficiency(
-        model_factory=_make_model_frozen,
-        train_dataset=train_ds,
-        val_dataset=val_ds,
-        label_counts=label_counts,
-        n_seeds=n_seeds,
-        epochs=args.epochs,
-        lr=args.lr,
-        batch_size=args.batch_size,
-        device=device,
+    results["pretrained_frozen"] = _run_cached_label_efficiency(
+        _make_head_pt, train_cached_pt, val_cached_pt,
+        label_counts, n_seeds, args, device,
     )
 
-    # Method 2: Random init frozen encoder + linear probe
+    # Method 2: Random init features + linear probe
     print("    Method: random_init")
 
-    def _make_model_random():
-        enc = SpectralEncoder(frozen=True).to(device)
-        return build_model(task, head_type="linear", num_classes=num_classes, encoder=enc).to(device)
+    def _make_head_rnd():
+        return nn.Linear(384, num_classes).to(device)
 
-    results["random_init"] = run_label_efficiency(
-        model_factory=_make_model_random,
-        train_dataset=train_ds,
-        val_dataset=val_ds,
-        label_counts=label_counts,
-        n_seeds=n_seeds,
-        epochs=args.epochs,
-        lr=args.lr,
-        batch_size=args.batch_size,
-        device=device,
+    results["random_init"] = _run_cached_label_efficiency(
+        _make_head_rnd, train_cached_rnd, val_cached_rnd,
+        label_counts, n_seeds, args, device,
     )
+
+    return results
+
+
+def _run_cached_label_efficiency(
+    head_factory, train_cached, val_cached,
+    label_counts, n_seeds, args, device,
+) -> list[LabelEfficiencyResult]:
+    """Train linear probes on cached features (no encoder forward pass)."""
+    from hst.training.metrics import accuracy, f1
+
+    val_loader = DataLoader(val_cached, batch_size=args.batch_size, shuffle=False)
+    results = []
+
+    for n_labels in label_counts:
+        result = LabelEfficiencyResult(n_labels=n_labels)
+
+        for seed in range(n_seeds):
+            # Subsample from cached dataset
+            generator = torch.Generator().manual_seed(seed)
+            class_indices: dict[int, list[int]] = {}
+            for i in range(len(train_cached)):
+                label = int(train_cached[i][1].item())
+                class_indices.setdefault(label, []).append(i)
+
+            selected = []
+            for cls, indices in class_indices.items():
+                n = min(n_labels, len(indices))
+                perm = torch.randperm(len(indices), generator=generator)[:n]
+                selected.extend([indices[p] for p in perm])
+
+            subset = Subset(train_cached, selected)
+            train_loader = DataLoader(subset, batch_size=args.batch_size, shuffle=True)
+
+            # Train just the linear head
+            head = head_factory()
+            optimizer = torch.optim.Adam(head.parameters(), lr=args.lr)
+            criterion = nn.CrossEntropyLoss()
+
+            set_seed(seed)
+            head.train()
+            for epoch in range(args.epochs):
+                for features, labels in train_loader:
+                    features, labels = features.to(device), labels.to(device)
+                    logits = head(features)
+                    loss = criterion(logits, labels)
+                    optimizer.zero_grad()
+                    loss.backward()
+                    optimizer.step()
+
+            # Evaluate
+            head.eval()
+            all_preds, all_labels = [], []
+            with torch.no_grad():
+                for features, labels in val_loader:
+                    features = features.to(device)
+                    logits = head(features)
+                    all_preds.append(logits.cpu())
+                    all_labels.append(labels)
+
+            all_preds = torch.cat(all_preds)
+            all_labels = torch.cat(all_labels)
+            result.accuracies.append(float(accuracy(all_preds, all_labels)))
+            result.f1_scores.append(float(f1(all_preds, all_labels)))
+
+        results.append(result)
 
     return results
 
@@ -337,45 +423,61 @@ def _run_label_efficiency_for_task(
 # ── Band importance ─────────────────────────────────────────────────────────
 
 def run_band_importance_analysis(args: argparse.Namespace, device: torch.device, task_results: dict) -> dict:
-    """Run integrated gradients band importance for each trained model."""
+    """Run ablation-based band importance for each trained model.
+
+    Ablation zeros out band windows and measures task performance drop,
+    giving task-specific importance profiles (unlike IG which is dominated
+    by the shared frozen encoder).
+    """
     print("\n" + "=" * 60)
-    print("ANALYSIS: Band Importance (Integrated Gradients)")
+    print("ANALYSIS: Band Importance (Ablation)")
     print("=" * 60)
 
     mu = np.load(args.stats_dir / "mu.npy")
     sigma = np.load(args.stats_dir / "sigma.npy")
 
-    test_ds = EnMAPDataset(args.data_dir / "enmap", split="test", mean=mu, std=sigma)
-    test_loader = DataLoader(test_ds, batch_size=args.batch_size, num_workers=2)
-
     importances = {}
 
-    for task_name, task_info in task_results.items():
-        if task_info.get("model_path") is None:
+    # Ablation needs labeled data — build per-task test loaders
+    task_configs = {
+        "crop_type": {
+            "num_classes": NUM_CDL_CLASSES,
+            "labeler": CDLLabeler(args.data_dir / "cdl", args.data_dir / "enmap"),
+        },
+        "vegetation_stress": {
+            "num_classes": 2,
+            "labeler": make_vegetation_stress_labeler(),
+        },
+    }
+
+    for task_name, config in task_configs.items():
+        if task_name not in task_results or task_results[task_name].get("model_path") is None:
             continue
 
-        print(f"  Computing importance for: {task_name}")
-        model_path = Path(task_info["model_path"])
+        print(f"  Computing importance for: {task_name}", flush=True)
+        model_path = Path(task_results[task_name]["model_path"])
 
-        # Rebuild model architecture
-        if task_name == "anomaly":
-            encoder = build_encoder(args.checkpoint, device, frozen=True)
-            model = build_model("anomaly", head_type="anomaly", encoder=encoder)
-        elif task_name == "crop_type":
-            encoder = build_encoder(args.checkpoint, device, frozen=True)
-            model = build_model("crop_type", head_type="linear", num_classes=NUM_CDL_CLASSES, encoder=encoder)
-        else:  # vegetation_stress
-            encoder = build_encoder(args.checkpoint, device, frozen=True)
-            model = build_model("vegetation_stress", head_type="linear", num_classes=2, encoder=encoder)
+        # Build labeled test set
+        test_ds = EnMAPDataset(
+            args.data_dir / "enmap", split="test", mean=mu, std=sigma,
+            labeler=config["labeler"],
+        )
+        test_ds = filter_valid_samples(test_ds)
+        test_loader = DataLoader(test_ds, batch_size=args.batch_size, num_workers=2)
 
+        # Rebuild and load model
+        encoder = build_encoder(args.checkpoint, device, frozen=True)
+        model = build_model(task_name, head_type="linear", num_classes=config["num_classes"], encoder=encoder)
         model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
         model = model.to(device)
 
-        ig = IntegratedGradientsAttribution(model, device=device)
-        importance = ig.attribute_dataset(test_loader, n_samples=50, n_steps=30)
+        criterion = nn.CrossEntropyLoss()
+        ablation = AblationAttribution(model, criterion, window_size=10, stride=5)
+        importance = ablation.attribute_dataset(test_loader, device=device)
         importances[task_name] = importance
 
-        print(f"    Top 5 bands: {torch.topk(importance, 5).indices.tolist()}")
+        top5 = torch.topk(importance, 5)
+        print(f"    Top 5 bands: {top5.indices.tolist()} (importance: {[f'{v:.4f}' for v in top5.values.tolist()]})")
 
     # Generate figures
     if importances:
@@ -456,23 +558,38 @@ def main():
 
     # Run all three task experiments
     task_results = {}
-    task_results["crop_type"] = run_crop_type(args, device)
-    task_results["vegetation_stress"] = run_vegetation_stress(args, device)
-    task_results["anomaly"] = run_anomaly(args, device)
+    for task_name, task_fn in [
+        ("crop_type", run_crop_type),
+        ("vegetation_stress", run_vegetation_stress),
+        ("anomaly", run_anomaly),
+    ]:
+        try:
+            task_results[task_name] = task_fn(args, device)
+        except Exception as e:
+            print(f"\n  ERROR in {task_name}: {e}")
+            task_results[task_name] = {"error": str(e)}
 
     # Band importance analysis
     importances = {}
     if not args.skip_band_importance:
-        importances = run_band_importance_analysis(args, device, task_results)
+        try:
+            importances = run_band_importance_analysis(args, device, task_results)
+        except Exception as e:
+            print(f"\n  ERROR in band importance: {e}")
+            import traceback; traceback.print_exc()
 
     # Cross-sensor analysis
     cross_sensor = {}
     if not args.skip_cross_sensor:
-        cross_sensor = run_cross_sensor_analysis(args, device, task_results, importances)
+        try:
+            cross_sensor = run_cross_sensor_analysis(args, device, task_results, importances)
+        except Exception as e:
+            print(f"\n  ERROR in cross-sensor: {e}")
+            import traceback; traceback.print_exc()
 
     # Save all results as JSON
     all_results = {
-        "tasks": {k: {kk: vv for kk, vv in v.items() if kk != "train_result"} for k, v in task_results.items()},
+        "tasks": {k: {kk: vv for kk, vv in v.items() if kk not in ("train_result",)} for k, v in task_results.items()},
         "band_importances": importances,
         "cross_sensor": cross_sensor,
     }
