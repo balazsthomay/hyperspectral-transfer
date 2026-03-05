@@ -33,13 +33,14 @@ def accuracy(preds: torch.Tensor, targets: torch.Tensor) -> float:
     return float(accuracy_score(t, p))
 
 
-def f1(preds: torch.Tensor, targets: torch.Tensor, average: str = "binary") -> float:
+def f1(preds: torch.Tensor, targets: torch.Tensor, average: str = "auto") -> float:
     """Compute F1 score.
 
     Args:
         preds: Predictions — logits ``(N, C)`` or class indices ``(N,)``.
         targets: Ground truth class indices ``(N,)``.
-        average: Averaging method (``"binary"``, ``"macro"``, ``"weighted"``).
+        average: Averaging method. ``"auto"`` selects ``"binary"`` for 2 classes,
+            ``"weighted"`` otherwise.
 
     Returns:
         F1 score as a float.
@@ -48,6 +49,9 @@ def f1(preds: torch.Tensor, targets: torch.Tensor, average: str = "binary") -> f
     t = _to_numpy(targets)
     if p.ndim == 2:
         p = p.argmax(axis=1)
+    if average == "auto":
+        num_classes = len(np.unique(np.concatenate([t, p])))
+        average = "binary" if num_classes <= 2 else "weighted"
     return float(f1_score(t, p, average=average, zero_division=0))
 
 
